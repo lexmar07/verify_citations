@@ -164,14 +164,21 @@ class CitationVerifier:
                 result['verbose_logs'].extend(verbose_logs)
 
         # Check 3b: DOI verification via CrossRef
-        if entry.get('doi', ''):
-            doi_correct, doi_msg, doi_details, doi_verbose_logs = self._check_doi_crossref(entry)
-            result['checks']['doi_correct'] = doi_correct
-            result['messages'].append(doi_msg)
-            if doi_details:
-                result['doi_details'] = doi_details
-            if doi_verbose_logs:
-                result['verbose_logs'].extend(doi_verbose_logs)
+        _doi_raw = self._remove_curly_braces(entry.get('doi', '')).strip()
+        if _doi_raw:
+            _BOGUS_DOIS = {'none', 'mimeo', 'n/a', 'na', 'forthcoming', 'manuscript'}
+            if _doi_raw.lower() in _BOGUS_DOIS:
+                result['messages'].append(
+                    f"⚠ DOI field contains non-standard value: '{_doi_raw}'"
+                )
+            else:
+                doi_correct, doi_msg, doi_details, doi_verbose_logs = self._check_doi_crossref(entry)
+                result['checks']['doi_correct'] = doi_correct
+                result['messages'].append(doi_msg)
+                if doi_details:
+                    result['doi_details'] = doi_details
+                if doi_verbose_logs:
+                    result['verbose_logs'].extend(doi_verbose_logs)
 
         # Check 4: Version information (arXiv, published, etc.)
         version_info = self._check_version_info(entry)
@@ -1282,15 +1289,18 @@ class CitationVerifier:
         Verify DOI via CrossRef API.
 
         Resolves the DOI at https://api.crossref.org/works/{doi} and compares
-        the returned metadata (title, year, volume, journal) against the BibTeX
-        entry.  Follows the same retry/rate-limit handling as other checks.
+        the returned metadata against the BibTeX entry.  Title comparison uses
+        normalized strings (lowercase, alphanumeric characters only) so that
+        punctuation and LaTeX artefacts do not cause false mismatches.
 
         Returns:
             Tuple of (correct, message, details_dict, verbose_logs)
-            - correct=True  : DOI resolved and all checked fields match
-            - correct=False : DOI not found, or one or more fields mismatch
-            - correct=None  : DOI could not be verified (network error, rate limit,
-                              or missing data for comparison)
+            - correct=True  : DOI resolved and title matches (year/volume/journal
+                              mismatches are recorded as warnings, not failures)
+            - correct=False : DOI not found (404), or title does not match
+                              (indicating the DOI points to the wrong paper)
+            - correct=None  : DOI could not be verified (network error, rate
+                              limit, or missing data for comparison)
         """
         verbose_logs = []
         doi = self._remove_curly_braces(entry.get('doi', '')).strip()
@@ -1298,11 +1308,14 @@ class CitationVerifier:
         verbose_logs.append(f"  Checking DOI via CrossRef: {doi}")
 
         url = f"https://api.crossref.org/works/{doi}"
+        request_kwargs: Dict = {'timeout': self.timeout}
         if self.crossref_mailto:
-            url += f"?mailto={self.crossref_mailto}"
+            request_kwargs['headers'] = {
+                'User-Agent': f'verify-citations/1.0 (mailto:{self.crossref_mailto})'
+            }
 
         try:
-            response = self._make_request_with_retry('get', url, verbose_logs, timeout=self.timeout)
+            response = self._make_request_with_retry('get', url, verbose_logs, **request_kwargs)
 
             if response.status_code == 404:
                 verbose_logs.append("    ✗ DOI not found in CrossRef")
@@ -1318,7 +1331,7 @@ class CitationVerifier:
 
             cr_message = response.json().get('message', {})
 
-            # --- Title comparison ---
+            # --- Title comparison (normalized: lowercase, alphanumeric only) ---
             bibtex_title = self._remove_curly_braces(entry.get('title', ''))
             cr_titles = cr_message.get('title', [])
             cr_title = cr_titles[0] if cr_titles else ''
@@ -1329,20 +1342,19 @@ class CitationVerifier:
 
             title_match = None
             if bibtex_title and cr_title:
-                similarity = SequenceMatcher(
-                    None, bibtex_title.lower(), cr_title.lower()
-                ).ratio()
+                norm_bib = re.sub(r'[^a-z0-9]', '', bibtex_title.lower())
+                norm_cr = re.sub(r'[^a-z0-9]', '', cr_title.lower())
+                similarity = SequenceMatcher(None, norm_bib, norm_cr).ratio()
                 verbose_logs.append(
                     f"    Similarity: {similarity:.2%}, Threshold: {self.TITLE_MATCH_THRESHOLD:.2%}"
                 )
                 title_match = similarity >= self.TITLE_MATCH_THRESHOLD
                 verbose_logs.append(f"    Result: {'✓ Match' if title_match else '✗ Mismatch'}")
 
-            mismatches = []
-            if title_match is False:
-                mismatches.append(('title', bibtex_title, cr_title))
+            # --- Metadata checks (year, volume, journal) – warnings only ---
+            metadata_mismatches = []
 
-            # --- Year comparison ---
+            # Year
             bibtex_year = self._remove_curly_braces(entry.get('year', '')).strip()
             if bibtex_year:
                 cr_year = None
@@ -1356,11 +1368,11 @@ class CitationVerifier:
                         verbose_logs.append(
                             f"  Year mismatch: BibTeX={bibtex_year}, CrossRef={cr_year}"
                         )
-                        mismatches.append(('year', bibtex_year, cr_year))
+                        metadata_mismatches.append(('year', bibtex_year, cr_year))
                     else:
                         verbose_logs.append(f"  Year: {bibtex_year} ✓")
 
-            # --- Volume comparison ---
+            # Volume
             bibtex_volume = self._remove_curly_braces(entry.get('volume', '')).strip()
             if bibtex_volume:
                 cr_volume = cr_message.get('volume', '')
@@ -1369,11 +1381,11 @@ class CitationVerifier:
                         verbose_logs.append(
                             f"  Volume mismatch: BibTeX={bibtex_volume}, CrossRef={cr_volume}"
                         )
-                        mismatches.append(('volume', bibtex_volume, cr_volume))
+                        metadata_mismatches.append(('volume', bibtex_volume, cr_volume))
                     else:
                         verbose_logs.append(f"  Volume: {bibtex_volume} ✓")
 
-            # --- Journal / booktitle comparison ---
+            # Journal / booktitle
             bibtex_journal = self._remove_curly_braces(
                 entry.get('journal', '') or entry.get('booktitle', '')
             ).strip()
@@ -1388,27 +1400,48 @@ class CitationVerifier:
                         verbose_logs.append(
                             f"  Journal mismatch: BibTeX='{bibtex_journal}', CrossRef='{cr_journal}'"
                         )
-                        mismatches.append(('journal', bibtex_journal, cr_journal))
+                        metadata_mismatches.append(('journal', bibtex_journal, cr_journal))
                     else:
                         verbose_logs.append(
                             f"  Journal: ✓ (similarity {journal_similarity:.2%})"
                         )
 
             # --- Build result ---
-            if mismatches:
+            # Title mismatch → DOI points to the wrong paper (hard failure)
+            if title_match is False:
+                suggested_doi = self._suggest_doi_from_title(bibtex_title, verbose_logs)
+                details = {
+                    'doi': doi,
+                    'entry_title': bibtex_title,
+                    'crossref_title': cr_title,
+                    'title_match': False,
+                    'suggested_doi': suggested_doi,
+                    'metadata_mismatches': metadata_mismatches,
+                }
+                msg = (
+                    "⚠ CrossRef DOI title mismatch (wrong DOI?):"
+                    f"\n    BibTeX title:   '{bibtex_title}'"
+                    f"\n    CrossRef title: '{cr_title}'"
+                )
+                if suggested_doi:
+                    msg += f"\n    💡 Suggested DOI: {suggested_doi}"
+                return False, msg, details, verbose_logs
+
+            # Title matches – metadata mismatches are warnings, not failures
+            if metadata_mismatches:
                 details = {
                     'doi': doi,
                     'entry_title': bibtex_title,
                     'crossref_title': cr_title,
                     'title_match': title_match,
-                    'mismatches': mismatches,
+                    'metadata_mismatches': metadata_mismatches,
                 }
                 parts = [
                     f"{field}: BibTeX='{bib}' vs CrossRef='{cr}'"
-                    for field, bib, cr in mismatches
+                    for field, bib, cr in metadata_mismatches
                 ]
-                msg = "⚠ CrossRef DOI mismatch(es):\n    " + "\n    ".join(parts)
-                return False, msg, details, verbose_logs
+                msg = "⚠ DOI verified but metadata mismatch(es):\n    " + "\n    ".join(parts)
+                return True, msg, details, verbose_logs
 
             if title_match is True:
                 return True, "✓ DOI verified via CrossRef", None, verbose_logs
@@ -1419,6 +1452,67 @@ class CitationVerifier:
         except requests.exceptions.RequestException as e:
             verbose_logs.append(f"  ✗ Error querying CrossRef: {str(e)}")
             return None, f"- Could not verify DOI via CrossRef: {str(e)}", None, verbose_logs
+
+    def _suggest_doi_from_title(self, title: str, verbose_logs: List[str]) -> Optional[str]:
+        """
+        Search CrossRef for the DOI that best matches the given title.
+
+        Called when _check_doi_crossref detects a title mismatch, indicating the
+        BibTeX DOI may point to the wrong paper.  Queries:
+            GET https://api.crossref.org/works?query.title={title}&rows=3
+
+        Returns:
+            The best-matching DOI string, or None if no suitable match found.
+        """
+        verbose_logs.append("  Searching CrossRef for a suggested DOI...")
+
+        request_kwargs: Dict = {'timeout': self.timeout}
+        if self.crossref_mailto:
+            request_kwargs['headers'] = {
+                'User-Agent': f'verify-citations/1.0 (mailto:{self.crossref_mailto})'
+            }
+
+        try:
+            url = (
+                f"https://api.crossref.org/works"
+                f"?query.title={quote_plus(title)}&rows=3"
+            )
+            response = self._make_request_with_retry('get', url, verbose_logs, **request_kwargs)
+
+            if response.status_code != 200:
+                verbose_logs.append(
+                    f"    ✗ CrossRef suggestion search returned {response.status_code}"
+                )
+                return None
+
+            items = response.json().get('message', {}).get('items', [])
+            norm_bib = re.sub(r'[^a-z0-9]', '', title.lower())
+            best_doi: Optional[str] = None
+            best_sim = 0.0
+
+            for item in items:
+                cr_titles = item.get('title', [])
+                cr_title = cr_titles[0] if cr_titles else ''
+                if not cr_title:
+                    continue
+                norm_cr = re.sub(r'[^a-z0-9]', '', cr_title.lower())
+                sim = SequenceMatcher(None, norm_bib, norm_cr).ratio()
+                if sim > best_sim and sim >= self.TITLE_MATCH_THRESHOLD:
+                    best_sim = sim
+                    best_doi = item.get('DOI') or None
+
+            if best_doi:
+                verbose_logs.append(
+                    f"  💡 Suggested DOI: {best_doi} (similarity {best_sim:.2%})"
+                )
+            else:
+                verbose_logs.append("  No suitable DOI suggestion found")
+
+            return best_doi
+
+        except requests.exceptions.RequestException as e:
+            verbose_logs.append(f"  ✗ Error searching for suggested DOI: {str(e)}")
+            return None
 
     def _check_version_info(self, entry: Dict) -> Optional[str]:
         """
